@@ -1,0 +1,1391 @@
+---
+title: "**Mean People's Ratings Wrapped**"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+geometry: margin=0.8in
+fontsize: 11pt
+mainfont: Helvetica
+sansfont: Helvetica
+header-includes:
+  - \usepackage{xcolor}
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \usepackage{array}
+  - \definecolor{xred}{HTML}{B3001B}
+  - \definecolor{xgreen}{HTML}{146B3A}
+---
+
+```{r setup, include=FALSE}
+# One-time install (run in the Console, not while knitting):
+# install.packages(c("tidyverse","readxl","ggtext","tidytext","stopwords","ragg",
+#                    "patchwork","ggspatial","rosm","raster","prettymapr","sf","maps",
+#                    "reshape2","png","knitr","rmarkdown"))
+library(tidyverse)   # dplyr, tidyr, ggplot2, stringr, forcats, purrr
+library(readxl)
+library(ggtext)
+library(patchwork)
+
+# Christmas palette used everywhere
+xmas_red   <- "#B3001B"
+xmas_green <- "#146B3A"
+xmas_gold  <- "#C9A227"
+cat_cols   <- c("Restaurants" = xmas_red,
+                "Bars & Coffee Shops" = xmas_green,
+                "Bakeries & Ice Cream Shops" = xmas_gold)
+
+# ragg renders emojis inside figures
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      dev = "ragg_png", dpi = 300, fig.align = "center",
+                      fig.pos = "H", out.width = "100%")
+options(knitr.graphics.auto_pdf = FALSE)
+
+# font used in all figures
+font <- "Helvetica"
+
+# theme_bw everywhere; all figure text goes through ggtext (element_markdown)
+theme_set(
+  theme_bw(base_size = 10, base_family = font) +
+    theme(plot.title = element_markdown(face = "bold", size = 11, hjust = 0.5, halign = 0.5),
+          plot.title.position = "plot",
+          plot.subtitle = element_markdown(hjust = 0.5, halign = 0.5),
+          plot.caption = element_markdown(),
+          axis.title.x = element_markdown(),
+          axis.title.y = element_markdown(angle = 90),
+          axis.text.x = element_markdown(),
+          axis.text.y = element_markdown(),
+          legend.text = element_markdown(),
+          legend.title = element_markdown(),
+          strip.text = element_markdown(face = "bold", colour = "black"),
+          strip.background = element_rect(fill = "white", colour = "black", linewidth = 0.6),
+          panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.6),
+          panel.spacing = unit(10, "pt"),
+          legend.position = "bottom",
+          panel.grid.minor = element_blank())
+)
+
+# default font for text drawn by ggtext geoms
+c("richtext", "textbox") %>%
+  walk(~ update_geom_defaults(.x, list(family = font)))
+
+# Helper: colored text in the PDF
+red   <- function(x) paste0("\\textcolor{xred}{\\textbf{", x, "}}")
+green <- function(x) paste0("\\textcolor{xgreen}{\\textbf{", x, "}}")
+
+# Helper: escape LaTeX special characters in venue names
+tex <- function(x) str_replace_all(x, "([&%$#_])", "\\\\\\1")
+
+# Helper: Helvetica has no emojis, so draw one with ragg and place it in the text
+emo <- function(x) {
+  f <- sprintf("emoji_%x.png", utf8ToInt(x)[1])   # saved next to the Rmd
+  ragg::agg_png(f, width = 160, height = 160, background = "transparent")
+  grid::grid.text(x, gp = grid::gpar(fontsize = 120))
+  invisible(dev.off())
+  paste0("\\raisebox{-0.15em}{\\includegraphics[height=1.05em]{",
+         f, "}}")
+}
+
+# ---- tables drawn with ggtext ----
+line_in <- 0.165                                   # inches per line of table text
+
+# df: character columns (markdown allowed); widths: share of page width per column
+table_part <- function(df, widths, title) {
+  plain <- function(x) str_remove_all(x, "<[^>]+>|\\*\\*")
+  lines <- df %>%
+    map2(widths, ~ pmax(1, ceiling(str_length(plain(.x)) / (.y * 6.8 * 14)),
+                       str_count(.x, "<br>") + 1)) %>%
+    reduce(pmax)
+  h <- c(1, lines) + 0.5                           # header + rows, with padding
+  top <- -(cumsum(h) - h)
+  total <- sum(h)
+  left <- cumsum(widths) - widths
+
+  p <- ggplot() +
+    geom_hline(yintercept = c(0.1, -h[1] + 0.2, -total), linewidth = 0.35)
+  for (j in seq_along(df)) {
+    cell <- tibble(x = left[j], y = top - 0.15,
+                   label = c(paste0("**", names(df)[j], "**"), df[[j]]))
+    p <- p + geom_textbox(data = cell, aes(x, y, label = label),
+                          width = unit(widths[j], "npc"), hjust = 0, vjust = 1, size = 8.5 / .pt,
+                          fill = NA, box.colour = NA, box.padding = unit(c(0, 3, 0, 0), "pt"),
+                          box.margin = unit(rep(0, 4), "pt"))
+  }
+  p <- p +
+    scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+    scale_y_continuous(limits = c(-total - 0.1, 0.2), expand = c(0, 0)) +
+    labs(title = title) +
+    theme_void(base_family = font) +
+    theme(plot.title = element_markdown(face = "bold", size = 10, hjust = 0.5, halign = 0.5),
+          plot.title.position = "plot",
+          plot.margin = margin(2, 0, 6, 0))
+  list(plot = p, units = total + 0.3)
+}
+
+stack_tables <- function(parts) {
+  wrap_plots(map(parts, "plot"), ncol = 1, heights = map_dbl(parts, "units"))
+}
+stack_height <- function(parts) sum(map_dbl(parts, "units")) * line_in + 0.35 * length(parts)
+```
+
+```{r data}
+# Use the private ratings file if it is in this folder; otherwise use the mock data
+file <- if (file.exists("mean_people_ratings_shiny.xlsx")) {
+  "mean_people_ratings_shiny.xlsx"
+} else {
+  "mock_ratings.xlsx"
+}
+
+ratings <- c("Restaurants" = "Restaurants",
+             "Bars & Coffee Shops" = "Bars",
+             "Bakeries & Ice Cream Shops" = "Bakeries") %>%
+  map(~ read_excel(file, sheet = .x)) %>%             # read each sheet
+  bind_rows(.id = "category") %>%                     # stack, keep category name
+  rename(Food = What_You_Had, Overall = Rater_Score) %>%  # What_You_Had = food score
+  mutate(
+    Date = as.Date(Date, format = "%m/%d/%Y"),
+    # fix spelling variants so one venue is not counted twice
+    Name = Name %>% str_squish() %>% str_replace_all("’", "'") %>%
+      str_replace("^The Cubby Bear Chicago$", "Cubby Bear Chicago"),
+    # one category per venue, whichever sheet it was logged in
+    category = case_when(
+      Name %in% c("Cubby Bear Chicago", "Oloroso", "Strangelove's") ~ "Restaurants",
+      Name == "Crust" ~ "Bakeries & Ice Cream Shops",
+      TRUE ~ category),
+    category = factor(category, levels = names(cat_cols)),
+    # fix venues recorded under two different neighborhoods
+    Neighborhood = case_when(
+      Name == "Queen & Rook"   ~ "Queen Village",
+      Name == "Ba Le Bakery"   ~ "Little Saigon",
+      Name == "Isgro Pastries" ~ "Italian Market",
+      TRUE ~ Neighborhood),
+    # merge adjacent neighborhoods
+    Neighborhood = recode(Neighborhood,
+                          "CC-West" = "CC",
+                          "Italian Market" = "Bella Vista",
+                          "Little Saigon" = "Bella Vista",
+                          "East Passyunk" = "Passyunk Square")
+  )
+
+date_from <- ratings %>% summarise(d = min(Date)) %>% pull(d) %>% format("%m/%d/%y")
+date_to   <- ratings %>% summarise(d = max(Date)) %>% pull(d) %>% format("%m/%d/%y")
+```
+
+---
+subtitle: "Mike and Chloe, From `r date_from` To `r date_to`"
+---
+
+\vspace{6pt}
+\begingroup
+\renewcommand{\addvspace}[1]{}
+\setcounter{tocdepth}{2}
+\tableofcontents
+\endgroup
+
+\newpage
+
+# The Basics
+
+```{r basics}
+# unique venues per category: both raters combined, then each rater
+basic <- ratings %>%
+  group_by(category) %>%
+  summarise(Total = n_distinct(Name),
+            Mike  = n_distinct(Name[Rater == "Mike"]),
+            Chloe = n_distinct(Name[Rater == "Chloe"]))
+
+# unique venues overall (a venue in two categories counts once)
+all_n <- ratings %>%
+  summarise(Total = n_distinct(Name),
+            Mike  = n_distinct(Name[Rater == "Mike"]),
+            Chloe = n_distinct(Name[Rater == "Chloe"]))
+
+# venues still listed in more than one category
+multi <- ratings %>%
+  distinct(Name, category) %>%
+  count(Name) %>%
+  filter(n > 1) %>%
+  pull(Name)
+kind <- c("Restaurants" = "for restaurant", "Bars & Coffee Shops" = "for bar/coffee shop",
+          "Bakeries & Ice Cream Shops" = "for soft serve/ice cream")
+multi_text <- ratings %>%
+  filter(Name %in% multi) %>%
+  distinct(Name, category, Date) %>%
+  count(Name, category) %>%
+  group_by(Name) %>%
+  summarise(detail = paste(paste(n, kind[as.character(category)]), collapse = " and ")) %>%
+  summarise(txt = paste0(paste0(tex(Name), " is listed in more than one category (", detail, ")",
+                                collapse = "; "),
+                         ", so the three counts add up to more than the total.")) %>%
+  pull(txt)
+```
+
+Together we rated `r red(all_n$Total)` unique venues (Mike `r all_n$Mike`, Chloe `r all_n$Chloe`).
+
+- `r green(basic$Total[1])` restaurants (Mike `r basic$Mike[1]`, Chloe `r basic$Chloe[1]`)
+- `r green(basic$Total[2])` bars/coffee shops (Mike `r basic$Mike[2]`, Chloe `r basic$Chloe[2]`)
+- `r green(basic$Total[3])` bakeries/ice cream shops (Mike `r basic$Mike[3]`, Chloe `r basic$Chloe[3]`)
+
+*`r multi_text`*
+
+```{r app-shot, results='asis'}
+# shown only if app_screenshot.png is in the same folder as this Rmd
+if (file.exists("app_screenshot.png")) {
+  cat("\\includegraphics[width=\\linewidth]{app_screenshot.png}\n\n")
+  # title of the caption, then a blank line so the note starts a new paragraph
+  cat("\\textbf{The current version of Mean People's ", emo("🦅"),
+      " Food Ratings by Chloe \\& Mike, shot in December 2026.}\n\n", sep = "")
+  cat("The Wishlist data is barely used in this analysis, but the records we have been",
+      "working so hard to update are just too cute! Who knows how the UI will change from",
+      "here, but this is what the app looked like in its first year.\n")
+}
+```
+
+\newpage
+
+# Places We Went Back To
+
+A visit is one day at a venue. Each cell shows our Food and Vibe score from the first visit to the latest, and the arrow compares the latest with the first.
+
+```{r repeat-data}
+# one score per venue, day and rater
+by_visit <- ratings %>%
+  group_by(Name, Date, Rater) %>%
+  summarise(score = mean(Overall), .groups = "drop")
+
+# venues visited on more than one day
+repeats <- by_visit %>%
+  group_by(Name) %>%
+  summarise(visits = n_distinct(Date),
+            dates = paste(format(sort(unique(Date)), "%m/%d/%y"), collapse = "<br>")) %>%
+  filter(visits > 1)
+
+trend_mark <- function(d) case_when(
+  d > 0 ~ paste0("<span style='color:", xmas_green, "'>**▲ +", sprintf("%.2f", d), "**</span>"),
+  d < 0 ~ paste0("<span style='color:", xmas_red, "'>**▼ ", sprintf("%.2f", d), "**</span>"),
+  TRUE ~ "**= same**")
+
+# each rater's path across visits (compared with their own earlier score)
+paths <- by_visit %>%
+  semi_join(repeats, by = "Name") %>%
+  arrange(Name, Rater, Date) %>%
+  group_by(Name, Rater) %>%
+  summarise(n = n(),
+            path = paste(sprintf("%.2f", score), collapse = " → "),
+            change = last(score) - first(score), .groups = "drop") %>%
+  mutate(cell = if_else(n > 1, paste0(path, "<br>", trend_mark(change)),
+                        paste0(path, "<br>(rated once)")))
+
+# verdict per venue: average change of those who rated it more than once
+verdict <- paths %>%
+  filter(n > 1) %>%
+  group_by(Name) %>%
+  summarise(change = mean(change))
+
+n_up   <- sum(verdict$change > 0)
+n_down <- sum(verdict$change < 0)
+n_same <- sum(verdict$change == 0)
+
+repeat_part <- repeats %>%
+  left_join(paths %>% select(Name, Rater, cell) %>%
+              pivot_wider(names_from = Rater, values_from = cell), by = "Name") %>%
+  left_join(verdict, by = "Name") %>%
+  arrange(desc(change), desc(visits), Name) %>%
+  transmute(Venue = paste0("**", Name, "**"),
+            `Visit dates` = dates,
+            Mike = replace_na(Mike, "-"),
+            Chloe = replace_na(Chloe, "-"),
+            Overall = if_else(is.na(change), "-", trend_mark(change))) %>%
+  table_part(c(0.30, 0.15, 0.21, 0.21, 0.13), "Repeat visits")
+```
+
+We went back to `r red(nrow(repeats))` venues. Ratings went up at `r green(n_up)`, down at `r red(n_down)` and stayed the same at `r n_same`.
+
+```{r repeat-table, fig.width=6.8, fig.height=min(8, stack_height(list(repeat_part)))}
+stack_tables(list(repeat_part))
+```
+
+# Month by Month
+
+```{r monthly, fig.width=8, fig.height=4.2}
+monthly <- ratings %>%
+  mutate(month = floor_date(Date, "month")) %>%              # collapse to month
+  group_by(category, month) %>%
+  summarise(n = n_distinct(Name), .groups = "drop") %>%      # unique venues
+  complete(category,                                         # months with none = 0
+           month = seq(min(month), max(month), by = "month"),
+           fill = list(n = 0))
+
+monthly %>%
+  ggplot(aes(month, n, color = category, linetype = category, shape = category)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.8, alpha = 0.7) +
+  geom_richtext(data = . %>% filter(n > 0), aes(label = n), fill = NA, label.colour = NA,
+                vjust = -0.3, size = 3.6, show.legend = FALSE) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%y-%m") +
+  scale_y_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  scale_color_manual(values = cat_cols) +
+  scale_linetype_manual(values = c("solid", "dashed", "dotdash")) +
+  scale_shape_manual(values = c(16, 17, 15)) +
+  labs(x = "Month (YY-MM)", y = "Unique venues rated",
+       color = NULL, linetype = NULL, shape = NULL,
+       title = "How busy were our <span style='color:#B3001B'>taste buds</span>?") +
+  theme(axis.text.x = element_markdown(angle = 45, hjust = 1))
+```
+
+\newpage
+
+# Rating Distributions
+
+```{r dist-functions}
+# long data: one row per rating per standard
+long <- ratings %>%
+  pivot_longer(c(Overall, Food, Vibe), names_to = "standard", values_to = "score") %>%
+  mutate(standard = factor(standard, c("Overall", "Food", "Vibe"),
+                           c("Food & Vibe", "Food", "Vibe")))
+
+who_levels <- c("Mike & Chloe (average)", "Mike", "Chloe")
+
+# data for the nine facets of one category
+facet_data <- function(cat_name) {
+  d <- long %>% filter(category == cat_name)
+  avg <- d %>%                                   # average the two raters per visit
+    group_by(standard, Name, Date) %>%
+    summarise(score = mean(score), .groups = "drop") %>%
+    mutate(who = who_levels[1])
+  bind_rows(avg, d %>% select(standard, Name, Date, score, who = Rater)) %>%
+    mutate(who = factor(who, who_levels))
+}
+
+# mean and median per facet
+facet_stats <- function(d) {
+  d %>% group_by(standard, who) %>%
+    summarise(Mean = mean(score), Median = median(score), n = n(), .groups = "drop")
+}
+
+dist_plot <- function(cat_name, fill_col, y_max) {
+  d <- facet_data(cat_name)
+  s <- facet_stats(d)
+  lines <- s %>% pivot_longer(c(Mean, Median), names_to = "stat", values_to = "x")
+
+  d %>%
+    count(standard, who, score) %>%              # frequency of each score
+    ggplot(aes(score, n)) +
+    geom_col(width = 0.23, fill = fill_col, alpha = 0.75) +
+    geom_vline(data = lines, aes(xintercept = x, color = stat),
+               linetype = "dotted", linewidth = 0.9, alpha = 0.7) +
+    geom_richtext(data = s,
+                  aes(x = 5.3, y = Inf,
+                      label = sprintf("<span style='color:%s'>Mean %.2f</span><br><span style='color:%s'>Median %.2f</span><br>Rated n = %d",
+                                      xmas_red, Mean, xmas_green, Median, n)),
+                  hjust = 1, vjust = 1, size = 2.5, fill = NA, label.color = NA,
+                  inherit.aes = FALSE) +
+    facet_grid(standard ~ who) +
+    scale_x_continuous(breaks = 1:5, limits = c(0.75, 5.35)) +
+    scale_y_continuous(limits = c(0, y_max), expand = c(0, 0)) +
+    scale_color_manual(values = c(Mean = xmas_red, Median = xmas_green)) +
+    labs(x = "Rating", y = "Count", color = NULL) +
+    theme(panel.spacing.y = unit(16, "pt"), panel.spacing.x = unit(10, "pt"))
+}
+
+# auto-written summary for one category
+dist_summary <- function(cat_name) {
+  s <- facet_stats(facet_data(cat_name))
+  g <- function(st, w, col = "Mean") s %>% filter(standard == st, who == w) %>% pull(col)
+  f <- function(x) sprintf("%.2f", x)
+  gap <- g("Food & Vibe", "Chloe") - g("Food & Vibe", "Mike")
+  higher <- if (gap > 0) "Chloe" else "Mike"
+  vf <- g("Food", who_levels[1]) - g("Vibe", who_levels[1])
+  paste0(
+    "**Summary.** The combined mean is ", red(f(g("Food & Vibe", who_levels[1]))),
+    " (median ", f(g("Food & Vibe", who_levels[1], "Median")), "). ",
+    green(higher), " averages ", f(abs(gap)), " points higher overall (Mike ",
+    f(g("Food & Vibe", "Mike")), ", Chloe ", f(g("Food & Vibe", "Chloe")), "). ",
+    "Food averages ", f(g("Food", who_levels[1])), " and Vibe ", f(g("Vibe", who_levels[1])),
+    ", so ", if (vf > 0) "the food scores above the atmosphere." else "atmosphere scores above the food."
+  )
+}
+```
+
+**How to read the columns.**
+
+- **Left (Mike & Chloe average):** the mean of our two scores for each visit (or the single score if only one of us rated it).
+- **Middle (Mike):** based on Mike's own ratings only.
+- **Right (Chloe):** based on Chloe's own ratings only.
+
+## Restaurants
+
+```{r dist-rest, fig.width=8.5, fig.height=6.5}
+dist_plot("Restaurants", xmas_red, 40)
+```
+
+`r dist_summary("Restaurants")`
+
+\newpage
+
+## Bars and Coffee Shops
+
+```{r dist-bar, fig.width=8.5, fig.height=6.5}
+dist_plot("Bars & Coffee Shops", xmas_green, 20)
+```
+
+`r dist_summary("Bars & Coffee Shops")`
+
+\newpage
+
+## Bakeries and Ice Cream Shops
+
+```{r dist-bake, fig.width=8.5, fig.height=6.5}
+dist_plot("Bakeries & Ice Cream Shops", xmas_gold, 20)
+```
+
+`r dist_summary("Bakeries & Ice Cream Shops")`
+
+# What Drives the Means?
+
+```{r coef-data}
+# mean with venue-clustered standard error
+# (ratings of the same venue are not independent)
+cluster_mean <- function(data, value) {
+  data %>%
+    mutate(est = mean({{ value }}), N = n()) %>%
+    group_by(Name, .add = TRUE) %>%                        # add venue as cluster
+    summarise(e = sum({{ value }} - est),                  # residual sum per venue
+              est = first(est), N = first(N), .groups = "drop_last") %>%
+    summarise(G = n(), se = sqrt(G / (G - 1) * sum(e^2)) / first(N),
+              est = first(est), .groups = "drop")
+}
+
+vf_long <- long %>% filter(standard != "Food & Vibe")      # Food and Vibe stacked
+
+panels <- c("By rater", "By venue category", "By standard")
+
+coefs <- bind_rows(
+  vf_long %>% group_by(term = Rater) %>% cluster_mean(score) %>%
+    mutate(panel = panels[1]),
+  vf_long %>% group_by(term = as.character(category)) %>% cluster_mean(score) %>%
+    mutate(panel = panels[2]),
+  vf_long %>% group_by(term = as.character(standard)) %>% cluster_mean(score) %>%
+    mutate(panel = panels[3])
+) %>%
+  mutate(panel = factor(panel, panels),
+         term = factor(term, c("Mike", "Chloe", names(cat_cols), "Food", "Vibe")),
+         col = case_when(term == "Mike" ~ xmas_green,        # rater panel
+                         term == "Chloe" ~ xmas_red,
+                         TRUE ~ "black"))                    # everything else black
+```
+
+```{r coef-plot, fig.width=7, fig.height=5.8}
+coefs %>%
+  ggplot(aes(est, fct_rev(term), color = col)) +
+  # 95% CI: solid thin line; 90% CI: thick, more transparent line
+  geom_linerange(aes(xmin = est - qt(.975, G - 1) * se, xmax = est + qt(.975, G - 1) * se,
+                     alpha = "95% CI"), linewidth = 0.8) +
+  geom_linerange(aes(xmin = est - qt(.95, G - 1) * se, xmax = est + qt(.95, G - 1) * se,
+                     alpha = "90% CI"), linewidth = 3.5) +
+  geom_point(aes(shape = panel), size = 3, alpha = 0.75) +
+  geom_richtext(aes(label = sprintf("%.2f", est)), vjust = -0.5, size = 3,
+                fill = NA, label.colour = NA, show.legend = FALSE) +
+  facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+  scale_color_identity() +
+  scale_shape_manual(values = c(16, 17, 15), guide = "none") +
+  scale_alpha_manual(values = c("95% CI" = 1, "90% CI" = 0.35), breaks = c("95% CI", "90% CI")) +
+  guides(alpha = guide_legend(override.aes = list(linewidth = c(0.8, 3.5), color = "black"))) +
+  scale_y_discrete(expand = expansion(add = c(0.5, 0.9))) +
+  coord_cartesian(xlim = c(2, 4)) +
+  labs(x = "Mean rating", y = NULL, alpha = NULL,
+       title = "Comparisons of Average Ratings by Rater, Venue Category, and Standard") +
+  theme(plot.title = element_markdown(face = "bold", hjust = 0.5, halign = 0.5),
+        plot.title.position = "plot")
+```
+
+```{r coef-tests}
+# rater gap: Chloe minus Mike on the SAME visit and standard (paired)
+rater_test <- vf_long %>%
+  select(Name, Date, category, standard, Rater, score) %>%
+  pivot_wider(names_from = Rater, values_from = score) %>%
+  drop_na(Mike, Chloe) %>%
+  mutate(diff = Chloe - Mike) %>%
+  cluster_mean(diff) %>%
+  mutate(p = 2 * pt(-abs(est / se), G - 1))
+
+# standard gap: Food minus Vibe within the same rating (paired)
+std_test <- ratings %>%
+  mutate(diff = Food - Vibe) %>%
+  cluster_mean(diff) %>%
+  mutate(p = 2 * pt(-abs(est / se), G - 1))
+
+# category gaps: all three pairs, Holm-adjusted for multiple comparisons
+cc <- coefs %>% filter(panel == panels[2]) %>% mutate(term = as.character(term))
+cat_test <- cc %>%
+  cross_join(cc, suffix = c("_a", "_b")) %>%
+  filter(term_a < term_b) %>%
+  mutate(p = 2 * pt(-abs((est_a - est_b) / sqrt(se_a^2 + se_b^2)), pmin(G_a, G_b) - 1),
+         p = p.adjust(p, "holm"))
+
+others <- bind_rows(
+  cat_test %>% transmute(label = paste(tex(term_a), "vs.", tex(term_b)), p),
+  std_test %>% transmute(label = "Food vs. Vibe", p)
+)
+
+p_text <- function(p) case_when(p < .01 ~ "p < .01", p < .05 ~ "p < .05", TRUE ~ "n.s.")
+level_text <- function(p) case_when(p < .01 ~ "significant at the 99\\% level",
+                                    p < .05 ~ "significant at the 95\\% level",
+                                    TRUE ~ "not statistically significant")
+```
+
+**Summary.**
+
+- On the visits we both rated, `r red(if (rater_test$est < 0) "Mike" else "Chloe")` rated `r red(sprintf("%.2f", abs(rater_test$est)))` points higher than `r if (rater_test$est < 0) "Chloe" else "Mike"` on average (`r p_text(rater_test$p)`), `r level_text(rater_test$p)`.
+- All other comparisons (`r paste(others$label[others$p >= .05], collapse = "; ")`) are not statistically significant.
+
+# Where Did We Eat?
+
+```{r geo}
+# approximate neighborhood centers (edit if you want to nudge a point)
+coords <- tribble(
+  ~Neighborhood,~lat,~lon,
+  "CC",39.9505,-75.1650, "CC-West",39.9510,-75.1760, "Rittenhouse",39.9490,-75.1720,
+  "Old City",39.9510,-75.1450, "Chinatown",39.9555,-75.1560, "Fairmount",39.9675,-75.1760,
+  "Fishtown",39.9730,-75.1330, "Gayborhood",39.9480,-75.1610, "Grad Hospital",39.9440,-75.1760,
+  "Italian Market",39.9380,-75.1580, "Little Saigon",39.9345,-75.1600,
+  "South Philly",39.9270,-75.1650, "East Passyunk",39.9290,-75.1630,
+  "Passyunk Square",39.9330,-75.1640, "Pennsport",39.9310,-75.1480,
+  "Bella Vista",39.9385,-75.1570, "Queen Village",39.9370,-75.1480,
+  "Society Hill",39.9435,-75.1465, "Northern Liberties",39.9650,-75.1420,
+  "Penn's Landing",39.9460,-75.1400, "West Philly",39.9540,-75.2100,
+  "East Falls",40.0110,-75.1930, "Manayunk",40.0260,-75.2240, "Roxborough",40.0370,-75.2200,
+  "Harrowgate",39.9990,-75.1060, "Olney",40.0390,-75.1210, "Oak Lane",40.0560,-75.1380,
+  "Somerton",40.1220,-75.0110, "FDR Park",39.9030,-75.1830,
+  "Ardmore",40.0060,-75.2860, "Bala Cynwyd",40.0070,-75.2340, "Conshohocken",40.0790,-75.3020,
+  "Wayne",40.0440,-75.3880, "Media",39.9170,-75.3880, "Lansdale",40.2420,-75.2840,
+  "Bethlehem",40.6260,-75.3700, "Schnecksville",40.6750,-75.6120,
+  "NYC",40.7410,-73.9900, "Brooklyn Heights",40.6960,-73.9930, "Chicago",41.8900,-87.6400,
+  "Cape May",38.9350,-74.9060, "Ocean City",39.2780,-74.5750, "Cherry Hill",39.9270,-75.0300,
+  "Deptford",39.8380,-75.0960, "Jackson",40.1380,-74.4400
+)
+
+outside <- c("NYC", "Brooklyn Heights", "Chicago", "Cape May", "Ocean City",
+             "Cherry Hill", "Deptford", "Jackson")
+
+# stop early if a new neighborhood has no coordinates yet
+missing_nb <- ratings %>% anti_join(coords, by = "Neighborhood") %>% distinct(Neighborhood)
+if (nrow(missing_nb) > 0) stop("Add coordinates for: ", toString(missing_nb$Neighborhood))
+
+pa <- ratings %>%
+  filter(!Neighborhood %in% outside) %>%
+  group_by(Neighborhood) %>%
+  summarise(venues = n_distinct(Name), score = mean(Overall)) %>%
+  left_join(coords, by = "Neighborhood")
+
+away <- ratings %>%
+  filter(Neighborhood %in% outside) %>%
+  mutate(city = if_else(Neighborhood == "Brooklyn Heights", "NYC", Neighborhood)) %>%
+  group_by(city) %>%
+  summarise(venues = n_distinct(Name)) %>%
+  left_join(coords, by = c("city" = "Neighborhood")) %>%
+  rename(Neighborhood = city)
+
+# Philadelphia zoom window; farther suburbs go in a separate overview
+in_city <- function(d) d %>% filter(between(lat, 39.88, 40.135), between(lon, -75.31, -74.99))
+pts_sf <- function(d) sf::st_as_sf(d, coords = c("lon", "lat"), crs = 4326, remove = FALSE)
+
+# black-and-white street map: download OpenStreetMap tiles and convert to grey.
+# Falls back to plain county outlines if tiles cannot be downloaded.
+grey_base <- function(xl, yl) {
+  tryCatch({
+    img <- rosm::osm.image(rosm::makebbox(yl[2], xl[2], yl[1], xl[1]), type = "osm",
+                           cachedir = "tile_cache", progress = "none", quiet = TRUE)
+    grey <- 0.299 * img[, , 1] + 0.587 * img[, , 2] + 0.114 * img[, , 3]
+    grey <- 0.35 + 0.65 * grey                       # lighten so labels stay readable
+    bb <- attr(img, "bbox")                          # tile extent in Web Mercator metres
+    # annotation_raster takes positions in the map's own units (metres)
+    annotation_raster(as.raster(grey), bb[1, 1], bb[1, 2], bb[2, 1], bb[2, 2], interpolate = TRUE)
+  }, error = function(e) {
+    geom_polygon(data = map_data("county", "pennsylvania"), aes(long, lat, group = group),
+                 fill = "white", color = "grey50")
+  })
+}
+# plain-text degree labels, so ggtext can draw the axis text
+map_coord <- function(xl, yl, by = 0.1) {
+  ticks <- function(l) seq(ceiling(l[1] / by) * by, floor(l[2] / by) * by, by)
+  list(coord_sf(xlim = xl, ylim = yl, crs = 3857, default_crs = sf::st_crs(4326)),
+       scale_x_continuous(breaks = ticks(xl), labels = function(x) paste0(sprintf("%.1f", abs(x)), "°W")),
+       scale_y_continuous(breaks = ticks(yl), labels = function(y) paste0(sprintf("%.1f", y), "°N")))
+}
+
+# hand-placed label positions (lx, ly) so bold ggtext labels do not overlap
+# hj: 1 = text ends at lx, 0 = text starts at lx, 0.5 = centered
+label_pos <- tribble(
+  ~Neighborhood, ~lx, ~ly, ~hj,
+  "Fairmount", -75.232, 39.980, 1,       "Chinatown", -75.232, 39.970, 1,
+  "West Philly", -75.232, 39.960, 1,     "CC", -75.232, 39.950, 1,
+  "Rittenhouse", -75.232, 39.940, 1,     "Gayborhood", -75.232, 39.930, 1,
+  "Grad Hospital", -75.232, 39.920, 1,   "Passyunk Square", -75.232, 39.910, 1,
+  "South Philly", -75.232, 39.900, 1,
+  "Fishtown", -75.087, 39.982, 0,        "Northern Liberties", -75.087, 39.970, 0,
+  "Old City", -75.087, 39.958, 0,        "Penn's Landing", -75.087, 39.946, 0,
+  "Society Hill", -75.087, 39.934, 0,    "Bella Vista", -75.087, 39.922, 0,
+  "Queen Village", -75.087, 39.910, 0,   "Pennsport", -75.087, 39.898, 0,
+  "East Falls", -75.175, 40.014, 0,      "Manayunk", -75.228, 40.019, 0.5,
+  "Roxborough", -75.222, 40.046, 0.5,    "Bala Cynwyd", -75.203, 39.994, 0.5,
+  "Ardmore", -75.306, 39.993, 0,         "Conshohocken", -75.296, 40.088, 0,
+  "Somerton", -75.018, 40.122, 1,        "FDR Park", -75.183, 39.894, 0.5
+)
+far_pos <- tribble(
+  ~Neighborhood, ~lx, ~ly, ~hj,
+  "Schnecksville", -75.58, 40.705, 0,    "Bethlehem", -75.33, 40.575, 0.5,
+  "Lansdale", -75.284, 40.285, 0.5,      "Wayne", -75.45, 40.06, 1,
+  "Media", -75.45, 39.89, 1
+)
+away_pos <- tribble(
+  ~Neighborhood, ~lx, ~ly, ~hj,
+  "Chicago", -87.6, 43.0, 0.5,           "NYC", -73.0, 41.6, 0,
+  "Jackson", -73.0, 40.4, 0,             "Cherry Hill", -73.0, 39.4, 0,
+  "Ocean City", -73.0, 38.4, 0,          "Deptford", -76.4, 39.8, 1,
+  "Cape May", -76.2, 38.4, 1
+)
+
+# leader lines + ggtext labels; `label` column holds markdown
+map_labels <- function(d, pos, size = 2.8, nudge = 0.007) {
+  d <- d %>%
+    left_join(pos, by = "Neighborhood") %>%
+    mutate(lx = coalesce(lx, lon), ly = coalesce(ly, lat + nudge), hj = coalesce(hj, 0.5))
+  list(
+    geom_segment(data = d, aes(x = lon, y = lat, xend = lx, yend = ly),
+                 linewidth = 0.25, color = "black"),
+    geom_richtext(data = d, aes(lx, ly, label = label, hjust = hj), size = size, color = "black",
+                  fill = alpha("white", 0.85), label.colour = NA,
+                  label.padding = unit(rep(1, 4), "pt"))
+  )
+}
+
+city_x <- c(-75.33, -74.99); city_y <- c(39.88, 40.135)
+pa_x   <- c(-75.95, -74.75); pa_y   <- c(39.82, 40.75)
+```
+
+```{r map-count, fig.width=7, fig.height=8.6}
+# (1) density of unique venues in PA: one row per venue at its neighborhood center
+pa_venues <- pa %>% uncount(venues)
+pa_lab <- pa %>% mutate(label = paste0("**", Neighborhood, "** (", venues, ")"))
+far <- function(d) d %>% anti_join(in_city(d), by = "Neighborhood")
+
+p_pa <- ggplot() +
+  grey_base(city_x, city_y) +
+  stat_density_2d(data = in_city(pa_venues),
+                  aes(lon, lat, alpha = after_stat(level)),
+                  geom = "polygon", fill = xmas_red, h = c(0.04, 0.04)) +
+  geom_sf(data = pts_sf(in_city(pa)), aes(size = venues), color = xmas_green, alpha = 0.75) +
+  map_labels(in_city(pa_lab), label_pos) +
+  map_coord(city_x, city_y) +
+  scale_alpha(range = c(0.05, 0.22), guide = "none") +
+  scale_size_area(max_size = 8, guide = "none") +
+  labs(x = NULL, y = NULL, title = "Pennsylvania: Philadelphia and close suburbs")
+
+p_far <- ggplot() +
+  grey_base(pa_x, pa_y) +
+  geom_sf(data = pts_sf(pa), aes(size = venues), color = xmas_red, alpha = 0.65) +
+  map_labels(far(pa_lab), far_pos, size = 2.5) +
+  map_coord(pa_x, pa_y, by = 0.4)  +
+  scale_size_area(max_size = 6, guide = "none") +
+  labs(x = NULL, y = NULL, title = "Pennsylvania: Outside Philadelphia")
+
+# (2) cities outside PA
+states <- map_data("state")
+
+p_away <- ggplot() +
+  geom_polygon(data = states, aes(long, lat, group = group), fill = "white", color = "grey50") +
+  geom_point(data = away, aes(lon, lat, size = venues), color = xmas_red, alpha = 0.65) +
+  map_labels(away %>% mutate(label = paste0("**", Neighborhood, "** (", venues, ")")),
+             away_pos, size = 2.5, nudge = 0.7) +
+  coord_quickmap(xlim = c(-91, -67), ylim = c(37, 45)) +
+  scale_size_area(max_size = 9, guide = "none") +
+  labs(x = NULL, y = NULL, title = "Outside Pennsylvania")
+
+bottom <- (p_far | p_away) + plot_layout(widths = c(1.3, 1.7))
+p_pa / bottom + plot_layout(heights = c(2, 1))
+```
+
+# The Rankings
+
+```{r rank-functions}
+# venue score per category for a chosen set of raters
+venue_scores <- function(raters) {
+  d <- long %>%
+    filter(Rater %in% raters) %>%
+    group_by(category, standard, Name, Rater) %>%
+    summarise(score = mean(score), .groups = "drop")          # repeat visits averaged
+  d %>%
+    group_by(category, standard, Name) %>%
+    filter(n() == length(raters)) %>%                         # "both" = we both rated it
+    summarise(score = mean(score), .groups = "drop")
+}
+
+# top five ranks, ties included
+top5 <- function(raters) {
+  venue_scores(raters) %>%
+    group_by(category, standard) %>%
+    mutate(rank = min_rank(desc(score))) %>%
+    filter(rank <= 5) %>%
+    arrange(category, standard, rank, Name) %>%
+    ungroup()
+}
+
+both <- top5(c("Mike", "Chloe"))
+
+# ---- medal cards ----
+medal_cols <- c("1" = "#E5B80B", "2" = "#BFC3C8", "3" = "#C47A3D")
+tint_cols  <- c("1" = "#FFF4C2", "2" = "#F0F1F3", "3" = "#F8E6D6")
+
+# one card: colored banner, then one row per rank (units are inches)
+medal_part <- function(d, title, banner, W = 6.8) {
+  narrow <- W < 5                                    # half-page card
+  mx <- if (narrow) 0.27 else 0.36                   # medal position
+  sx <- if (narrow) 0.72 else 0.98                   # score position
+  vx <- if (narrow) 1.02 else 1.35                   # venue names start
+  d <- d %>%
+    mutate(key = as.character(rank),
+           medal = rank <= 3,
+           size = case_when(rank == 1 ~ 11.5, rank <= 3 ~ 9.5, TRUE ~ 8.5),
+           lines = ceiling(str_length(Venues) / ((W - vx - 0.1) * if_else(rank == 1, 10.5, 13.5))),
+           h = pmax(case_when(rank == 1 ~ 0.62, rank <= 3 ~ 0.52, TRUE ~ 0.32),
+                    lines * size * 1.25 / 72 + 0.16),
+           top = -0.36 - (cumsum(h) - h),
+           mid = top - h / 2,
+           venue_label = case_when(rank == 1 ~ paste0("**", Venues, "**"), TRUE ~ Venues))
+  total <- 0.36 + sum(d$h)
+  medals <- filter(d, medal)
+
+  p <- ggplot() +
+    annotate("rect", xmin = 0, xmax = W, ymin = -0.34, ymax = 0, fill = banner) +
+    annotate("richtext", x = W / 2, y = -0.17, label = paste0("**", title, "**"), colour = "white",
+             fill = NA, label.colour = NA, size = 3.8, family = font) +
+    geom_rect(data = d, aes(xmin = 0, xmax = W, ymin = top - h, ymax = top, fill = key),
+              colour = "grey80", linewidth = 0.25) +
+    # ribbon, medal, rank number
+    geom_segment(data = medals, aes(x = mx - 0.12, xend = mx, y = mid + 0.23, yend = mid),
+                 colour = xmas_red, linewidth = 2.2) +
+    geom_segment(data = medals, aes(x = mx + 0.12, xend = mx, y = mid + 0.23, yend = mid),
+                 colour = xmas_green, linewidth = 2.2) +
+    geom_point(data = medals, aes(mx, mid - 0.02, colour = key), size = 7.5) +
+    geom_point(data = medals, aes(mx, mid - 0.02), shape = 1, size = 5.8, colour = "white") +
+    geom_richtext(data = d, aes(mx, if_else(medal, mid - 0.02, mid), label = paste0("**", rank, "**")),
+                  fill = NA, label.colour = NA, size = 3) +
+    geom_richtext(data = d, aes(sx, mid, label = paste0("**", sprintf("%.2f", score), "**")),
+                  fill = NA, label.colour = NA, size = d$size / .pt) +
+    geom_textbox(data = d, aes(vx, mid, label = venue_label), size = d$size / .pt,
+                 width = unit(W - vx - 0.1, "in"), hjust = 0, vjust = 0.5, fill = NA, box.colour = NA,
+                 box.padding = unit(rep(0, 4), "pt"), box.margin = unit(rep(0, 4), "pt")) +
+    scale_fill_manual(values = c(tint_cols, "4" = "white", "5" = "white"), guide = "none") +
+    scale_colour_manual(values = medal_cols, guide = "none") +
+    scale_x_continuous(limits = c(0, W), expand = c(0, 0)) +
+    scale_y_continuous(limits = c(-total, 0), expand = c(0, 0)) +
+    theme_void(base_family = font)
+  list(plot = p, units = total)
+}
+
+rank_parts <- function(std, W = 6.8) {
+  imap(cat_cols, function(col, cat_name) {
+    both %>%
+      filter(standard == std, category == cat_name) %>%
+      group_by(rank, score) %>%
+      summarise(Venues = paste(Name, collapse = "  •  "), .groups = "drop") %>%
+      medal_part(cat_name, col, W)
+  }) %>% unname()
+}
+
+gap_in <- 0.18                                     # space between cards
+podium <- function(parts) {
+  wrap_plots(map(parts, ~ .x$plot + theme(plot.margin = margin(0, 0, gap_in * 72, 0))),
+             ncol = 1, heights = map_dbl(parts, "units"))
+}
+podium_height <- function(parts) sum(map_dbl(parts, "units")) + gap_in * length(parts)
+
+# two standards side by side; cards of the same category share a row
+half <- 3.35
+row_heights <- function(a, b) pmax(map_dbl(a, "units"), map_dbl(b, "units")) + gap_in
+side_by_side <- function(a, b, labels) {
+  head <- map(labels, ~ ggplot() +
+                annotate("richtext", x = 0, y = 0, label = paste0("**", .x, "**"), size = 4.2,
+                         family = font, fill = NA, label.colour = NA) +
+                theme_void())
+  rows <- row_heights(a, b)
+  fit <- function(part, h) part$plot +
+    scale_y_continuous(limits = c(-h, 0), expand = c(0, 0))
+  cards <- pmap(list(a, b, rows), function(x, y, h) list(fit(x, h), fit(y, h))) %>%
+    list_flatten()
+  wrap_plots(c(head, cards), ncol = 2, heights = c(0.35, rows))
+}
+```
+
+Only venues we **both** rated in that category are ranked. Gold, silver and bronze go to the top three; 4th and 5th are honorable mentions. Ties share a medal, so the next rank is skipped.
+
+## Food and Vibe
+
+```{r t-both, fig.width=6.8, fig.height=podium_height(rank_parts("Food & Vibe"))}
+podium(rank_parts("Food & Vibe"))
+```
+
+\newpage
+
+## Food Only and Vibe Only
+
+```{r t-split-data}
+food_cards <- rank_parts("Food", half)
+vibe_cards <- rank_parts("Vibe", half)
+split_height <- sum(row_heights(food_cards, vibe_cards)) + 0.35
+```
+
+```{r t-split, fig.width=6.8, fig.height=split_height}
+side_by_side(food_cards, vibe_cards, c("Food only", "Vibe only"))
+```
+
+\newpage
+
+# Best and Worst PA Neighborhoods
+
+```{r nb}
+nb_rank <- pa %>% arrange(desc(score))
+best  <- nb_rank %>% filter(score == max(score))
+worst <- nb_rank %>% filter(score == min(score))
+
+# priority: neighborhoods with more than one rated venue
+nb2 <- nb_rank %>% filter(venues >= 2)
+label_nb <- function(d) paste0(tex(d$Neighborhood), " (", sprintf("%.2f", d$score), ", ",
+                               d$venues, if_else(d$venues == 1, " venue)", " venues)"),
+                               collapse = "; ")
+```
+
+Averaging every rating (all categories, Food and Vibe, both raters):
+
+**Neighborhoods with at least two rated venues**
+
+- **Best:** `r green(label_nb(slice_max(nb2, score, n = 1)))`
+- **Worst:** `r red(label_nb(slice_min(nb2, score, n = 1)))`
+
+**Including neighborhoods rated only once** (a single venue can top or bottom the list by chance)
+
+- **Best:** `r green(label_nb(best))`
+- **Worst:** `r red(label_nb(worst))`
+
+```{r map-score, fig.width=7, fig.height=5.6}
+score_scale <- scale_fill_gradient2(low = xmas_red, mid = "#F6E7A1", high = xmas_green,
+                                    midpoint = median(pa$score), limits = range(pa$score),
+                                    name = "Mean score")
+score_lab <- pa %>% mutate(label = paste0("**", Neighborhood, "** ", sprintf("%.2f", score)))
+
+score_map <- function(d, lab, pos, xl, yl, ttl, size = 2.8, by = 0.1) {
+  ggplot() +
+    grey_base(xl, yl) +
+    map_labels(lab, pos, size = size) +
+    geom_sf(data = pts_sf(d), aes(fill = score), shape = 21, color = "black", size = 3.5) +
+    map_coord(xl, yl, by) +
+    score_scale +
+    labs(x = NULL, y = NULL, title = ttl)
+}
+
+m1 <- score_map(in_city(pa), in_city(score_lab), label_pos, city_x, city_y,
+                "Philadelphia and close suburbs")
+m2 <- score_map(pa, far(score_lab), far_pos, pa_x, pa_y, "Pennsylvania: Outside Philadelphia", size = 2.5, by = 0.4)
+
+m2 +
+  labs(caption = paste("All PA neighborhoods are shown, including those rated only once.",
+                       "This map labels only towns outside the Philadelphia frame.")) +
+  theme(legend.position = "bottom",
+        plot.caption = element_markdown(size = 8, hjust = 0.5, halign = 0.5),
+        plot.caption.position = "plot")
+```
+
+```{r map-score-city, fig.width=7, fig.height=7.6}
+m1 + theme(legend.position = "bottom")
+```
+
+# What Did We Write?
+
+```{r tokens}
+# words (letters and apostrophes) OR a single emoji
+token_rx <- "[\\p{L}][\\p{L}']*|[\\p{Extended_Pictographic}]"
+
+stop_list <- c(stopwords::stopwords("en"), "think", "though", "tho",
+               "also", "got", "get", "just", "one", "really", "pretty", "bit", "lol")
+
+tokens <- ratings %>%
+  mutate(id = row_number(),
+         token = Note %>% str_to_lower() %>% str_replace_all("’", "'") %>%
+           str_extract_all(token_rx)) %>%
+  unnest(token) %>%
+  mutate(token = str_remove(token, "'s$"),
+         token = if_else(token %in% c("liked", "likes"), "like", token)) %>%   # one word
+  filter(!token %in% stop_list,                                          # emojis never match
+         str_length(token) > 1 | str_detect(token, "\\p{Extended_Pictographic}"))
+```
+
+```{r top-words, fig.width=7, fig.height=5}
+tokens %>%
+  count(Rater, token) %>%
+  group_by(Rater) %>%
+  slice_max(n, n = 20, with_ties = FALSE) %>%
+  ungroup() %>%
+  mutate(Rater = factor(Rater, c("Mike", "Chloe")),              # Mike first
+         token = tidytext::reorder_within(token, n, Rater)) %>%
+  ggplot(aes(n, token, fill = Rater)) +
+  geom_col(show.legend = FALSE) +
+  geom_richtext(aes(label = n), hjust = 0, size = 2.7, fill = NA, label.colour = NA) +
+  facet_wrap(~ Rater, scales = "free") +
+  tidytext::scale_y_reordered() +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.14))) +
+  scale_fill_manual(values = c(Mike = xmas_green, Chloe = xmas_red)) +
+  labs(x = "Count", y = NULL, title = "Top 20 words per rater (excluding stopwords)") +
+  theme(plot.title = element_markdown(face = "bold", hjust = 0.5, halign = 0.5),
+        plot.title.position = "plot")
+```
+
+```{r note-length, fig.width=7, fig.height=3.2}
+ratings %>%
+  mutate(week = floor_date(Date, "week", week_start = 1),
+         Rater = factor(Rater, c("Mike", "Chloe"))) %>%
+  group_by(Rater, week) %>%
+  summarise(chars = mean(str_length(Note)), .groups = "drop") %>%
+  ggplot(aes(week, chars, color = Rater)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2, alpha = 0.65) +
+  scale_color_manual(values = c(Mike = xmas_green, Chloe = xmas_red)) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%y-%m") +
+  labs(x = "Week (labels show YY-MM)", y = "Average characters per note", color = NULL,
+       title = "Are our notes getting longer?") +
+  theme(axis.text.x = element_markdown(angle = 45, hjust = 1))
+```
+
+\newpage
+
+## Long Story Short
+
+Length is counted in characters.
+
+```{r extremes-data}
+extremes <- ratings %>%
+  mutate(chars = str_length(Note)) %>%
+  group_by(Rater) %>%
+  filter(chars == max(chars) | chars == min(chars)) %>%
+  mutate(type = if_else(chars == max(chars), "Longest", "Shortest")) %>%
+  ungroup() %>%
+  group_by(Rater, type, chars) %>%
+  summarise(text = paste0("\"", Note, "\" **(", Name, ")**", collapse = "<br>"), .groups = "drop") %>%
+  arrange(type, Rater) %>%
+  mutate(label = paste0("**<span style='color:", if_else(Rater == "Chloe", xmas_red, xmas_green), "'>",
+                        Rater, ", ", type, "</span>** (", chars, " characters)<br>", text))
+
+bubble <- function(label, y = unit(1, "npc")) {
+  gridtext::textbox_grob(label, x = unit(0.5, "npc"), y = y, width = unit(6.6, "in"),
+                         hjust = 0.5, vjust = 1,
+                         gp = grid::gpar(fontsize = 9.5, fontfamily = font, lineheight = 1.2),
+                         box_gp = grid::gpar(col = "black", lwd = 0.8),
+                         padding = unit(rep(6, 4), "pt"), r = unit(4, "pt"))
+}
+
+# measure each bubble so the gaps between them are identical
+bubble_gap <- 0.12                                 # inches
+invisible(ragg::agg_capture(width = 6.8, height = 8, units = "in", res = 300))
+bubble_h <- map_dbl(extremes$label,
+                    ~ grid::convertHeight(grid::grobHeight(bubble(.x)), "in", valueOnly = TRUE))
+invisible(dev.off())
+extremes_height <- sum(bubble_h) + bubble_gap * length(bubble_h) + 0.05
+```
+
+```{r extremes, fig.width=6.8, fig.height=extremes_height}
+grid::grid.newpage()
+offsets <- cumsum(c(0.02, head(bubble_h + bubble_gap, -1)))
+walk2(extremes$label, offsets,
+      ~ grid::grid.draw(bubble(.x, y = unit(1, "npc") - unit(.y, "in"))))
+```
+
+\newpage
+
+# Table for Two
+
+## Love Notes and Matching Taste
+
+How often we name each other in our notes, and how many hearts we drop (heart emojis and "<3"), by month. Many of the hearts are for dishes, not for each other.
+
+```{r couple-data}
+heart_rx <- "<3|♥|❤|💛|🤍|💚|💙|💜|🧡|🩷|🖤|💕|💖|💗|💓|💞|💘|💝|🫶|🥰|😍"
+
+signals <- ratings %>%
+  mutate(month = floor_date(Date, "month"),
+         other = if_else(Rater == "Mike", "chloe", "\\bmike\\b"),   # the other person's name
+         mention = str_detect(str_to_lower(Note), other),
+         hearts = str_count(Note, heart_rx),
+         Rater = factor(Rater, c("Mike", "Chloe")))
+
+couple_month <- signals %>%
+  group_by(Rater, month) %>%
+  summarise(share = mean(mention), hearts = sum(hearts), .groups = "drop")
+
+couple_total <- signals %>%
+  group_by(Rater) %>%
+  summarise(mentions = sum(mention), notes = n(), hearts = sum(hearts))
+
+tot <- function(who, col) couple_total %>% filter(Rater == who) %>% pull(col)
+```
+
+Mike named Chloe in `r green(tot("Mike", "mentions"))` of `r tot("Mike", "notes")` notes and left `r tot("Mike", "hearts")` hearts. Chloe named Mike in `r red(tot("Chloe", "mentions"))` of `r tot("Chloe", "notes")` notes and left `r tot("Chloe", "hearts")` hearts.
+
+```{r couple-plot, fig.width=7, fig.height=5}
+couple_cols <- scale_color_manual(values = c(Mike = xmas_green, Chloe = xmas_red))
+
+month_axis <- scale_x_date(breaks = sort(unique(couple_month$month)), date_labels = "%y-%m",
+                           limits = range(couple_month$month) + c(-20, 20))
+
+c1 <- couple_month %>%
+  ggplot(aes(month, share, color = Rater)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5, alpha = 0.7) +
+  couple_cols +
+  scale_y_continuous(labels = scales::percent, limits = c(0, NA)) +
+  month_axis +
+  labs(x = NULL, y = "Share of notes", color = NULL, title = "Notes that name the other person")
+
+c2 <- couple_month %>%
+  ggplot(aes(month, hearts, color = Rater)) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 2.5, alpha = 0.7) +
+  couple_cols +
+  scale_y_continuous(breaks = scales::breaks_pretty(), limits = c(0, NA)) +
+  month_axis +
+  labs(x = "Month (YY-MM)", y = "Hearts", color = NULL, title = "Hearts used")
+
+c1 / c2 & theme(axis.text.x = element_markdown(angle = 45, hjust = 1))
+```
+
+\newpage
+
+**Do our ratings move together?** Lines are each person's monthly average Food and Vibe score; faint dots are the single ratings. *r* is the correlation between our two scores on the visits we both rated (1 means we move in lockstep, 0 means no link).
+
+```{r taste-corr, fig.width=7, fig.height=6.3}
+rated <- ratings %>% mutate(month = floor_date(Date, "month"),
+                            Rater = factor(Rater, c("Mike", "Chloe")))
+
+corr_lab <- ratings %>%
+  group_by(category, Name, Date, Rater) %>%
+  summarise(score = mean(Overall), .groups = "drop") %>%
+  pivot_wider(names_from = Rater, values_from = score) %>%
+  drop_na(Mike, Chloe) %>%
+  group_by(category) %>%
+  summarise(label = sprintf("*r* = %.2f (%d visits)", cor(Mike, Chloe), n()))
+
+rated %>%
+  group_by(category, Rater, month) %>%
+  summarise(score = mean(Overall), .groups = "drop") %>%
+  ggplot(aes(month, score, color = Rater)) +
+  geom_jitter(data = rated, aes(month, Overall, shape = category), width = 6, height = 0.08,
+              alpha = 0.15, size = 1.4) +
+  geom_line(linewidth = 0.8) +
+  geom_point(aes(shape = category), size = 2.6, alpha = 0.7) +
+  scale_shape_manual(values = c(16, 17, 15), guide = "none") +
+  geom_richtext(data = corr_lab, aes(x = min(rated$month), y = 5.25, label = label),
+                inherit.aes = FALSE, hjust = 0, size = 3, fill = "white", label.colour = NA) +
+  facet_wrap(~ category, ncol = 1) +
+  scale_color_manual(values = c(Mike = xmas_green, Chloe = xmas_red)) +
+  scale_x_date(date_breaks = "1 month", date_labels = "%y-%m") +
+  scale_y_continuous(breaks = 1:5, limits = c(0.8, 5.5)) +
+  labs(x = "Month (YY-MM)", y = "Food and Vibe score", color = NULL,
+       title = "Our ratings, side by side")
+```
+
+\newpage
+
+## Same Table, Different Taste Buds
+
+```{r solo}
+solo <- bind_rows(Mike = top5("Mike"), Chloe = top5("Chloe"), .id = "rater")
+
+# rank-1 venues for the couple vs. each of us alone
+firsts <- bind_rows(both %>% mutate(rater = "Together"), solo) %>%
+  filter(rank == 1) %>%
+  group_by(category, standard, rater) %>%
+  summarise(v = paste(Name, collapse = "; "), .groups = "drop") %>%
+  pivot_wider(names_from = rater, values_from = v)
+
+# how many of the joint top five survive in each solo list
+overlap <- both %>%
+  select(category, standard, Name) %>%
+  left_join(solo %>% mutate(hit = 1) %>%
+              select(category, standard, Name, rater, hit) %>%
+              pivot_wider(names_from = rater, values_from = hit),
+            by = c("category", "standard", "Name")) %>%
+  group_by(category, standard) %>%
+  summarise(joint = n(), Mike = sum(!is.na(Mike)), Chloe = sum(!is.na(Chloe)), .groups = "drop")
+
+pct <- overlap %>% summarise(Mike = sum(Mike) / sum(joint), Chloe = sum(Chloe) / sum(joint))
+closer <- if (pct$Mike > pct$Chloe) "Mike" else "Chloe"
+
+# cases where our solo number-one lists share no venue
+split_first <- solo %>%
+  filter(rank == 1) %>%
+  group_by(category, standard) %>%
+  summarise(shared = sum(duplicated(Name)), .groups = "drop") %>%
+  filter(shared == 0)
+
+first_parts <- map(names(cat_cols), function(cat_name) {
+  firsts %>%
+    filter(category == cat_name) %>%
+    arrange(standard) %>%
+    transmute(Standard = as.character(standard),
+              Together = replace_na(Together, "-"), Mike, Chloe) %>%
+    table_part(c(0.14, 0.26, 0.30, 0.30), paste0(cat_name, ": number-one picks"))
+})
+```
+
+Of the joint top-five entries, `r red(paste0(round(100 * pct$Mike), "\\%"))` also appear in Mike's own top five and `r green(paste0(round(100 * pct$Chloe), "\\%"))` in Chloe's, so the joint list sits closer to `r closer`'s taste. In `r nrow(split_first)` of 9 category-by-standard rankings, our solo number-one picks have no venue in common. Solo lists include venues only one of us rated.
+
+```{r firsts-table, fig.width=6.8, fig.height=min(7.3, stack_height(first_parts))}
+stack_tables(first_parts)
+```
+
+
+
+\newpage
+
+**Our biggest splits.** The visits where our Food and Vibe scores were furthest apart, with both notes side by side.
+
+```{r disagree-data}
+disagree <- ratings %>%
+  group_by(category, Name, Date, Rater) %>%
+  summarise(score = mean(Overall), note = paste(Note, collapse = " "), .groups = "drop") %>%
+  pivot_wider(names_from = Rater, values_from = c(score, note)) %>%
+  drop_na(score_Mike, score_Chloe) %>%                  # visits we both rated
+  mutate(gap = abs(score_Mike - score_Chloe)) %>%
+  arrange(desc(gap), desc(Date))                        # ties: most recent first
+
+n_show <- 4
+n_tied <- sum(disagree$gap >= disagree$gap[n_show]) - n_show
+
+disagree_part <- disagree %>%
+  slice_head(n = n_show) %>%
+  transmute(Visit = paste0("**", Name, "**<br>", format(Date, "%m/%d/%y"),
+                           "<br>Gap: ", sprintf("%.2f", gap)),
+            Mike = paste0("<span style='color:", xmas_green, "'>**", sprintf("%.2f", score_Mike),
+                          "**</span> ", note_Mike),
+            Chloe = paste0("<span style='color:", xmas_red, "'>**", sprintf("%.2f", score_Chloe),
+                           "**</span> ", note_Chloe)) %>%
+  table_part(c(0.18, 0.41, 0.41), "Biggest disagreements")
+```
+
+```{r disagree, fig.width=6.8, fig.height=min(8, stack_height(list(disagree_part)))}
+stack_tables(list(disagree_part))
+```
+
+`r if (n_tied > 0) paste0("*", n_tied, " more visits tie with the smallest gap shown; the most recent ones are listed.*") else ""`
+
+\newpage
+
+# What Did We Order?
+
+Food types are picked up from keywords in our notes (a visit counts if either of us mentions the item). The score is the **Food** score for that visit, averaged over the two of us, so it rates the meal that included the item, not the item alone.
+
+```{r food-types}
+# keyword patterns (lower case); add or edit types here
+food_rx <- c(
+  "Coffee"             = "(?<!in )\\bcoffee\\b(?! ?(shop|house))|latte|cortado|americano|espresso|macchiato|pour ?over|cold brew|iced drip|freezo|flat white|cà ?phê",
+  "Pizza"              = "\\bpizza\\b(?! (jawn|hut))|pizzeria",
+  "Cinnamon Buns/Rolls"      = "cinn?amm?on (bun|roll|bon)|cinn?amm?on than|sticky but|sticky bun|morning bun",
+  "Croissants"         = "croissant",
+  "Breakfast & Brunch" = "\\b(breakfast|brunch|eggs?|omelette|french toast|benny|shakshuka)\\b|(?<!potato |scallion )pancakes?\\b",
+  "Pasta"              = "\\bpasta|rigatoni|\\borzo|agnolotti|linguini|spaghetti|rotolo|mac and cheese|gnocchi|ravioli|carbonara|lasagn",
+  "Ramen & Noodles"    = "\\bramen\\b|\\budon\\b|noodle|khao soi|jjajang|jjamppong|pancit",
+  "Burgers"            = "burger|double smash",
+  "Sandwiches"         = "sandwich|panini|\\bsando\\b|\\bbec\\b|\\bblt\\b|muffaletta|grilled cheese|cheesesteak|b[a]?[h]n mi",
+  "Tacos & Mexican"    = "\\btacos?\\b|taquitos|quesabirria|burrito|nachos|enmoladas|queso fundido",
+  "Sushi"              = "\\bsushi\\b|omakase|sashimi|handroll|nigiri|\\bmaki\\b",
+  "Dumplings"          = "dumpling|\\bmomos?\\b|khinkali|gyoza|dim ?sum",
+  "Ice Cream"          = "ice cream|soft ?serve|froyo|frozen yogurt|dippin.? dots",
+  "Cake"               = "\\bcake\\b|cheesecake|blondie",
+  "Cocktails & Beer"   = "cocktail|\\bbeer\\b|negroni|sherry\\b(?! vin)|\\bamaro"
+)
+
+# one row per visit x food type
+visit_food <- ratings %>%
+  group_by(category, Name, Date) %>%
+  summarise(text = str_to_lower(paste(Name, Note, collapse = " ")),
+            score = mean(Food), raters = n_distinct(Rater), .groups = "drop")
+
+tagged <- imap(food_rx, function(rx, type) {
+  visit_food %>% filter(str_detect(text, rx)) %>% mutate(type = type)
+}) %>%
+  bind_rows()
+
+# hand corrections: the keyword appears, but it was not ordered at that visit
+false_hits <- tribble(
+  ~Name, ~Date, ~type,
+  "Thank You Thank You", "2026-08-15", "Breakfast & Brunch",  # French toast was made at home
+  "Cellar Dog", "2026-10-16", "Coffee",                       # no drinks there
+  "Little Sicily Pizza 2", "2026-08-22", "Pizza",             # only in the shop's name
+  "Little Sicily Pizza 2", "2026-08-22", "Tacos & Mexican",   # the taco shop next door
+  "Mikado Japanese Restaurant", "2026-11-15", "Pizza",        # a debate about K-pizza
+  "Brauhaus Schmitz", "2026-10-31", "Breakfast & Brunch",     # egg dumplings
+  "Kettle Black", "2026-10-10", "Ice Cream",                  # "switch over to ice cream"
+  "Sao", "2026-07-22", "Cake",                                # hoe cake is cornbread
+  "Heidi's Austrian Style Strudel", "2026-12-18", "Cake"      # "almond-cake-like" strudel
+) %>%
+  mutate(Date = as.Date(Date))
+tagged <- tagged %>%
+  anti_join(false_hits, by = c("Name", "Date", "type")) %>%
+  # soft serve at Crystal Springs is rated under bakeries, not the lunch entry
+  filter(!(Name == "Crystal Springs Farm" & category == "Restaurants" & type == "Ice Cream"))
+
+# the 10 most common types (raise n_types to show more)
+n_types <- 10
+top_types <- tagged %>% count(type, sort = TRUE) %>% slice_head(n = n_types) %>% pull(type)
+tagged <- tagged %>% filter(type %in% top_types)
+
+food_stats <- tagged %>%
+  group_by(type) %>%
+  cluster_mean(score) %>%
+  left_join(count(tagged, type, name = "visits"), by = "type") %>%
+  mutate(type = fct_reorder(type, est))
+
+# best spot per type: highest mean food score among places we both rated
+best_spot <- tagged %>%
+  filter(raters == 2,
+         !(type == "Coffee" & Name == "Middle Child")) %>%   # not a coffee place
+  group_by(type, Name) %>%
+  summarise(score = mean(score), .groups = "drop_last") %>%
+  slice_max(score, n = 1) %>%
+  summarise(Spots = paste(Name, collapse = "; "), score = first(score), .groups = "drop")
+```
+
+```{r food-plot, fig.width=7, fig.height=4.8}
+food_stats %>%
+  ggplot(aes(est, type)) +
+  geom_linerange(aes(xmin = est - qt(.975, G - 1) * se, xmax = est + qt(.975, G - 1) * se),
+                 linewidth = 0.8, color = xmas_green) +
+  geom_linerange(aes(xmin = est - qt(.95, G - 1) * se, xmax = est + qt(.95, G - 1) * se),
+                 linewidth = 3.5, alpha = 0.35, color = xmas_green) +
+  geom_point(size = 3, color = xmas_red, alpha = 0.75) +
+  geom_richtext(aes(label = sprintf("%.2f (%d visits)", est, visits)), vjust = -0.4, size = 2.7,
+                fill = NA, label.colour = NA) +
+  coord_cartesian(xlim = c(1, 5)) +
+  scale_y_discrete(expand = expansion(add = c(0.5, 0.9))) +
+  labs(x = "Mean food score (Mike and Chloe average)", y = NULL,
+       title = "Ratings by food type",
+       caption = "Ten most common types. Thin line: 95% CI. Thick faded line: 90% CI.")
+```
+
+```{r food-best-data}
+food_part <- food_stats %>%
+  arrange(desc(est)) %>%
+  mutate(type = as.character(type)) %>%
+  left_join(best_spot, by = "type") %>%
+  transmute(`Food type` = paste0("**", type, "**"),
+            `Best spot` = Spots,
+            `Its food score` = sprintf("%.2f", score)) %>%
+  table_part(c(0.26, 0.58, 0.16), "Where to go for each")
+```
+
+```{r food-best, fig.width=6.8, fig.height=min(7.5, stack_height(list(food_part)))}
+stack_tables(list(food_part))
+```
+
+# Sentiment Extracted from Our Notes
+
+**Tool choice.** We let the computer read our notes with a list of "happy" words (like *great*) and "unhappy" words (like *bad*). Each happy word adds 1 point and each unhappy word takes away 1 point, and "not good" counts as unhappy.
+
+## What the text says
+
+```{r sentiment}
+bing <- tidytext::get_sentiments("bing")
+negators <- c("not", "no", "never", "isn't", "wasn't", "don't", "didn't", "couldn't", "can't")
+
+# words that Bing misreads in food reviews ("tastes like", "jam", "fried")
+bing <- bing %>% filter(!word %in% c("like", "jam", "fried", "chill", "pan", "hang"))
+
+# keep ALL words so we can see the word before each sentiment word
+words <- ratings %>%
+  mutate(id = row_number(),
+         token = Note %>% str_to_lower() %>% str_replace_all("’", "'") %>%
+           str_extract_all(token_rx)) %>%
+  unnest(token) %>%
+  group_by(id) %>%
+  mutate(prev = lag(token)) %>%
+  ungroup() %>%
+  inner_join(bing, by = c("token" = "word"), relationship = "many-to-many") %>%
+  distinct(id, token, prev, .keep_all = TRUE) %>%
+  mutate(value = if_else(sentiment == "positive", 1, -1),
+         value = if_else(prev %in% negators, -value, value))     # "not good" = negative
+
+# net score per note (0 = no sentiment words)
+note_sent <- ratings %>%
+  mutate(id = row_number()) %>%
+  left_join(words %>% group_by(id) %>% summarise(net = sum(value)), by = "id") %>%
+  mutate(net = replace_na(net, 0))
+
+# average net score per rater and category (same clustered SE as section 4)
+sent_coef <- note_sent %>%
+  group_by(category, Rater) %>%
+  cluster_mean(net) %>%
+  mutate(Rater = factor(Rater, c("Mike", "Chloe")))
+```
+
+```{r sent-coef, fig.width=7, fig.height=3.2}
+sent_coef %>%
+  ggplot(aes(Rater, est, color = Rater)) +
+  geom_linerange(aes(ymin = est - qt(.975, G - 1) * se, ymax = est + qt(.975, G - 1) * se),
+                 linewidth = 0.8) +
+  geom_linerange(aes(ymin = est - qt(.95, G - 1) * se, ymax = est + qt(.95, G - 1) * se),
+                 linewidth = 3.5, alpha = 0.35) +
+  geom_point(aes(shape = category), size = 3.5, alpha = 0.75) +
+  geom_richtext(aes(label = sprintf("%.2f", est)), hjust = -0.2, size = 3,
+                fill = NA, label.colour = NA) +
+  facet_wrap(~ category) +
+  scale_color_manual(values = c(Mike = xmas_green, Chloe = xmas_red), guide = "none") +
+  scale_shape_manual(values = c(16, 17, 15), guide = "none") +
+  labs(x = NULL, y = "Average sentiment score (from note text)",
+       title = "Average sentiment in our notes, by rater and category",
+       caption = "Thin line: 95% CI. Thick faded line: 90% CI.")
+```
+
+```{r words-numbers, fig.width=7, fig.height=3.5}
+note_sent %>%
+  ggplot(aes(Overall, net, color = Rater)) +
+  geom_jitter(width = 0.08, height = 0.15, alpha = 0.5) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE) +
+  scale_color_manual(values = c(Mike = xmas_green, Chloe = xmas_red), breaks = c("Mike", "Chloe")) +
+  labs(x = "Food & Vibe score", y = "Net sentiment (from note text)", color = NULL, title = "Words vs. numbers")
+```
+
+```{r word-compare, fig.width=7, fig.height=4}
+# left: most common sentiment words, both raters together
+p_common <- words %>%
+  count(token, value) %>%
+  group_by(value) %>%
+  slice_max(n, n = 10, with_ties = FALSE) %>%
+  ungroup() %>%
+  ggplot(aes(n * value, reorder(token, n * value))) +
+  geom_col(fill = "black") +
+  labs(x = "Count (negative to the left)", y = NULL, title = "Most common<br>sentiment words")
+
+# right: words that best separate the two of us
+# (weighted log-odds; z > 0 leans Mike, z < 0 leans Chloe)
+distinct_words <- tokens %>%
+  filter(!token %in% c("mike", "chloe")) %>%          # our names would trivially dominate
+  count(token, Rater) %>%
+  pivot_wider(names_from = Rater, values_from = n, values_fill = 0) %>%
+  mutate(prior = Mike + Chloe,                        # pooled counts as prior
+         a0 = sum(prior), n_m = sum(Mike), n_c = sum(Chloe),
+         delta = log((Mike + prior) / (n_m + a0 - Mike - prior)) -
+                 log((Chloe + prior) / (n_c + a0 - Chloe - prior)),
+         z = delta / sqrt(1 / (Mike + prior) + 1 / (Chloe + prior))) %>%
+  filter(prior >= 5)                                  # skip very rare words
+
+p_diff <- bind_rows(slice_max(distinct_words, z, n = 10, with_ties = FALSE),
+                    slice_min(distinct_words, z, n = 10, with_ties = FALSE)) %>%
+  mutate(who = if_else(z > 0, "Mike", "Chloe")) %>%
+  ggplot(aes(z, reorder(token, z), fill = who)) +
+  geom_col() +
+  scale_fill_manual(values = c(Mike = xmas_green, Chloe = xmas_red), breaks = c("Mike", "Chloe")) +
+  labs(x = "Chloe &larr; z-score &rarr; Mike", y = NULL, fill = NULL,
+       title = "Most distinctive<br>words")
+
+p_common + p_diff
+```
+
